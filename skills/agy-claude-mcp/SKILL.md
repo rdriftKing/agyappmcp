@@ -27,17 +27,19 @@ python "D:\5791\agyappmcp\install_mcp.py"
 
 ## 二、工具清單與呼叫方式
 
-### 1. Claude Code 呼叫 Antigravity 2.0 App (`antigravity` MCP)
+### 1. 操控 Antigravity 2.0 App (`antigravity` MCP — Claude Code 與 Antigravity 自身皆可使用)
 
-> **給 Claude Code 的重要提示**：此 MCP Server 註冊名稱為 `antigravity`，在 Claude Code 內部的完整工具名稱為 `mcp__antigravity__<工具名>`。若工具為延遲載入（Deferred Tools），請先呼叫 `ToolSearch` 搜尋 `"antigravity"` 或 `"agy_app"` 載入工具 schema，再直接呼叫以下工具（**不要**用 Bash 猜測路徑）：
+> **給 Claude Code 的重要提示**：此 MCP Server 註冊名稱為 `antigravity`，在 Claude Code 內部的完整工具名稱為 `mcp__antigravity__<工具名>`。若工具為延遲載入（Deferred Tools），請先呼叫 `ToolSearch` 搜尋 `"antigravity"` 或 `"agy_app"` 載入工具 schema，再直接呼叫以下工具（**不要**用 Bash 猜測路徑）。
+>
+> **給 Antigravity 2.0 自身的提示**：安裝腳本也會以 `--client antigravity` 模式將 `antigravity` MCP 註冊至 Antigravity 的 `mcp_config.json`，可透過 `call_mcp_tool`（`ServerName: "antigravity"`）呼叫以下 `agy_app_*` 與 `agy_cli_list_models`（為避免權限繞過，自身模式不開放 `agy_cli_ask`；`agy_app_new_conversation` 與 `agy_app_send_message` 預設 `wait_for_response=false`；`agy_app_send_message` 必填 `conversation_id` 並禁止自傳）。
 
-- `mcp__antigravity__agy_app_status`（`agy_app_status`）：檢查與執行中 Antigravity 2.0 App (`agentapi`) 及 `agy.exe` 的連線狀態與最新對話 ID。
-- `mcp__antigravity__agy_app_new_conversation`（`agy_app_new_conversation`）：直接在 **Antigravity 2.0 桌面 App** 開啟新對話並執行任務（參數：`prompt`, `title`, `model`, `project_id`, `wait_for_response`, `timeout_seconds`）。
-- `mcp__antigravity__agy_app_send_message`（`agy_app_send_message`）：直接向 **Antigravity 2.0 桌面 App** 中的既有對話傳送訊息並等待回覆（參數：`message`, `conversation_id` 未填預設最新活躍對話, `wait_for_response`）。
+- `mcp__antigravity__agy_app_status`（`agy_app_status`）：檢查與執行中 Antigravity 2.0 App (`agentapi`) 及 `agy.exe` 的連線狀態、最新對話 ID 與所屬 Project ID。
+- `mcp__antigravity__agy_app_new_conversation`（`agy_app_new_conversation`）：直接在 **Antigravity 2.0 桌面 App** 開啟新對話並執行任務（參數：`prompt`, `title`, `model`, `profile`, `project_id`, `source_conversation_id`, `wait_for_response`, `timeout_seconds`；未填 `project_id` 時會自動繼承 `source_conversation_id` 或當前活躍對話所屬的 Project）。
+- `mcp__antigravity__agy_app_send_message`（`agy_app_send_message`）：直接向 **Antigravity 2.0 桌面 App** 中的既有對話傳送訊息並可選擇等待回覆（參數：`message`, `conversation_id`, `source_conversation_id`, `wait_for_response`；Claude 端未填 `conversation_id` 預設最新活躍對話，AGY 自身模式必填且禁止自傳）。
 - `mcp__antigravity__agy_app_list_conversations`（`agy_app_list_conversations`）：列出 Antigravity 2.0 App 最近對話清單。
 - `mcp__antigravity__agy_app_get_conversation`（`agy_app_get_conversation`）：讀取指定對話的完整紀錄 (`USER_INPUT`、`PLANNER_RESPONSE`) 與 Artifact `.md` 檔案清單。
-- `mcp__antigravity__agy_app_list_projects`（`agy_app_list_projects`）：列出 Antigravity 2.0 App 已設定的所有專案 ID 與工作區路徑。
-- `mcp__antigravity__agy_cli_ask`（`agy_cli_ask`）：透過 `agy.exe --print` 在背景執行單次詢問（參數：`prompt`, `model`, `effort`, `mode`, `cwd`, `conversation_id`, `continue_last`）。
+- `mcp__antigravity__agy_app_list_projects`（`agy_app_list_projects`）：列出 Antigravity 2.0 App 已設定的所有專案 ID 與工作區路徑（支援一般資料夾與 Git 專案）。
+- `mcp__antigravity__agy_cli_ask`（`agy_cli_ask`，僅 Claude Code 端可用）：透過 `agy.exe --print` 在背景執行單次詢問（參數：`prompt`, `model`, `effort`, `mode`, `cwd`, `conversation_id`, `continue_last`）。
 - `mcp__antigravity__agy_cli_list_models`（`agy_cli_list_models`）：執行 `agy.exe models` 列出所有可用模型 ID。
 
 ### 2. Antigravity 2.0 App 呼叫 Claude Code (`claude-code` MCP)

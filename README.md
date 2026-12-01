@@ -11,9 +11,10 @@
    - 直接串接 Antigravity 2.0 官方內建的 `language_server.exe agentapi` 與本機 `transcript.jsonl`，支援在桌面 App 視窗中**開新對話、向既有對話傳送訊息、同步等待 Agent 回覆完成、讀取完整對話紀錄與 Artifacts**。
 2. **自動連線環境同步 (Global Sidecar + Lifecycle Hook)**：
    - 透過 [`sync_env.py`](./sync_env.py) 自動在 Antigravity 2.0 啟動或執行對話時，將最新的 `ANTIGRAVITY_LS_ADDRESS` 與 `ANTIGRAVITY_CSRF_TOKEN` 同步至本機 `bridge_env.json`（已列入 `.gitignore`，絕不外洩權杖）。
-3. **雙向互通**：
+3. **雙向互通與 Antigravity 自身 Session 管理**：
    - **Claude Code → Antigravity (`antigravity` MCP)**：在 Claude Code 中直接呼叫 Antigravity 2.0 桌面 App 或 `agy.exe --print`。
-   - **Antigravity → Claude Code (`claude-code` MCP)**：在 Antigravity 2.0 中直接呼叫 `claude.exe -p` 取得第二意見或委派任務。
+   - **Antigravity → Antigravity (`antigravity` MCP, `--client antigravity`)**：讓 Antigravity 2.0 自身也能在同一個或指定 Project 中建立新 Session (`agy_app_new_conversation`)、列出專案與對話、或傳送訊息給其他 Session（自動排除 `agy_cli_ask` 權限繞過風險，並內建自我傳訊防死鎖檢查）。
+   - **Antigravity → Claude Code (`claude-code` MCP)**：在 Antigravity 2.0 中直接呼叫 `claude.exe -p` 或即時傳訊至已開啟的 Claude Desktop 對話視窗。
 
 ---
 
@@ -29,25 +30,27 @@ python install_mcp.py
 
 `install_mcp.py` 會自動完成：
 - 設定 Antigravity 2.0 全域 Sidecar (`~/.gemini/config/sidecars/claude_mcp_bridge/sidecar.json`) 與 Lifecycle Hook (`~/.gemini/config/hooks.json`)。
-- 將 `antigravity` MCP 註冊至 Claude Code 全域設定 (`~/.claude.json`, Scope: `user`)。
-- 將 `claude-code` MCP 註冊至 Antigravity 全域設定 (`~/.gemini/config/mcp_config.json`) 並熱載入。
-- 將 `agy-claude-mcp` 技能安裝至全域技能目錄 (`~/.gemini/config/skills/agy-claude-mcp/SKILL.md`)。
+- 將 `antigravity` MCP（完整模式）註冊至 Claude Code 全域設定 (`~/.claude.json`, Scope: `user`)。
+- 將 `claude-code` 與 `antigravity`（`--client antigravity` 自身管理模式）註冊至 Antigravity 全域設定 (`~/.gemini/config/mcp_config.json`) 並熱載入。
+- 將 `agy-claude-mcp` 技能安裝至全域技能目錄 (`~/.gemini/config/skills/agy-claude-mcp/SKILL.md`、`~/.claude/skills/agy-claude-mcp/SKILL.md`)。
 
 ---
 
 ## MCP 工具清單
 
-### 1. Claude Code 端可用工具 (`antigravity` MCP)
+### 1. Antigravity App 控制工具 (`antigravity` MCP)
+
+> **說明**：Claude Code 端註冊為完整模式（全部 8 個工具）；Antigravity 2.0 自身註冊為 `--client antigravity` 模式（開放以下 7 個 App／模型工具，**不暴露** `agy_cli_ask`，且 `agy_app_new_conversation` / `agy_app_send_message` 預設 `wait_for_response=false`、`agy_app_send_message` 必填 `conversation_id` 並阻擋對自己傳訊）。
 
 | 工具名稱 | 功能說明 |
 | :--- | :--- |
-| `agy_app_status` | 檢查與執行中 **Antigravity 2.0 桌面 App** (`agentapi`) 及 `agy.exe` CLI 的連線狀態與最新對話 ID。 |
-| `agy_app_new_conversation` | 直接在 **Antigravity 2.0 桌面 App** 建立新對話並發送 Prompt（預設 `wait_for_response=true` 會等待 Agent 回覆完成並把完整結果傳回 Claude Code）。 |
-| `agy_app_send_message` | 直接傳送訊息至 **Antigravity 2.0 桌面 App** 中的既有對話（未填 `conversation_id` 時預設傳送至最新活躍對話），並可等待回覆。 |
+| `agy_app_status` | 檢查與執行中 **Antigravity 2.0 桌面 App** (`agentapi`) 及 `agy.exe` CLI 的連線狀態、最新對話 ID 與所屬 Project ID。 |
+| `agy_app_new_conversation` | 直接在 **Antigravity 2.0 桌面 App** 建立新對話並發送 Prompt（支援 `title`、`project_id`、`source_conversation_id`、`model`、`profile`；未填 `project_id` 時自動繼承當前／來源對話所屬 Project）。 |
+| `agy_app_send_message` | 直接傳送訊息至 **Antigravity 2.0 桌面 App** 中的既有對話（Claude 端未填 `conversation_id` 時預設最新活躍對話；AGY 自身模式必填 `conversation_id` 且阻擋自傳）。 |
 | `agy_app_list_conversations` | 列出 Antigravity 2.0 桌面 App 中最近的對話清單（含標題、`conversation_id`、`idle`/`working` 狀態與最後訊息摘要）。 |
 | `agy_app_get_conversation` | 讀取指定對話的完整對話紀錄（`USER_INPUT`、`PLANNER_RESPONSE`、思考過程與 Artifact `.md` 檔案清單）。 |
-| `agy_app_list_projects` | 列出 Antigravity 2.0 桌面 App 中設定的所有專案 ID 與資料夾路徑。 |
-| `agy_cli_ask` | 透過 `agy.exe --print` 在背景執行單次詢問或委派任務（支援指定 `model`、`effort`、`mode`、`conversation_id`）。 |
+| `agy_app_list_projects` | 列出 Antigravity 2.0 桌面 App 中設定的所有專案 ID 與資料夾路徑（支援一般資料夾與 Git 專案）。 |
+| `agy_cli_ask` | （僅 Claude Code 端）透過 `agy.exe --print` 在背景執行單次詢問或委派任務（支援指定 `model`、`effort`、`mode`、`conversation_id`）。 |
 | `agy_cli_list_models` | 列出 Antigravity 支援的所有模型清單（如 `gemini-4-argon-high`、`gemini-4-neon-xhigh` 等）。 |
 
 ### 2. Antigravity 2.0 端可用工具 (`claude-code` MCP)
@@ -69,4 +72,5 @@ python install_mcp.py
 - *「請用 `agy_app_list_conversations` 與 `agy_app_get_conversation` 讀取剛剛 Antigravity 對話的最新結果與產出的 Artifacts。」*
 
 ### 在 Antigravity 2.0 App 裡下 Prompt：
+- *「請用 `antigravity` MCP 的 `agy_app_new_conversation` 在同一個 Project 中建立一個名為 `Test_session_A` 的新 Session。」*
 - *「請用 `claude-code` MCP 的 `claude_ask` 詢問 Claude Code 對這個架構的看法，並把它的回覆整理給我。」*

@@ -91,7 +91,7 @@ def main():
     HOOKS_FILE.write_text(json.dumps(hooks, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"[OK] Configured Lifecycle Hook in {HOOKS_FILE}")
 
-    # 4. Register claude-code MCP in Antigravity's mcp_config.json
+    # 4. Register claude-code and antigravity (self-mode) MCP servers in Antigravity's mcp_config.json
     if MCP_CONFIG_FILE.exists():
         try:
             mcp_cfg = json.loads(MCP_CONFIG_FILE.read_text(encoding="utf-8"))
@@ -100,12 +100,17 @@ def main():
     else:
         mcp_cfg = {}
 
-    mcp_cfg.setdefault("mcpServers", {})["claude-code"] = {
+    mcp_servers = mcp_cfg.setdefault("mcpServers", {})
+    mcp_servers["claude-code"] = {
         "command": PYTHON_EXE,
         "args": [claude_server_script],
     }
+    mcp_servers["antigravity"] = {
+        "command": PYTHON_EXE,
+        "args": [agy_server_script, "--client", "antigravity"],
+    }
     MCP_CONFIG_FILE.write_text(json.dumps(mcp_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[OK] Registered 'claude-code' MCP in {MCP_CONFIG_FILE}")
+    print(f"[OK] Registered 'claude-code' and 'antigravity' (self-mode) MCP in {MCP_CONFIG_FILE}")
 
     # 5. Install Global Skill into ~/.gemini/config/skills/agy-claude-mcp and ~/.claude/skills/agy-claude-mcp
     repo_skill_md = REPO_DIR / "skills" / "agy-claude-mcp" / "SKILL.md"
@@ -118,21 +123,22 @@ def main():
         shutil.copy2(repo_skill_md, CLAUDE_GLOBAL_SKILL_DIR / "SKILL.md")
         print(f"[OK] Installed Claude Code Global Skill to {CLAUDE_GLOBAL_SKILL_DIR / 'SKILL.md'}")
 
-    # 6. Hot-refresh MCP server if running inside Antigravity 2.0
+    # 6. Hot-refresh MCP servers if running inside Antigravity 2.0
     ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
     if ls_addr and csrf:
-        try:
-            req = urllib.request.Request(
-                f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers",
-                data=json.dumps({"serverName": "claude-code"}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "x-codeium-csrf-token": csrf},
-                method="POST",
-            )
-            urllib.request.urlopen(req, timeout=5)
-            print("[OK] Triggered live RefreshMcpServers for 'claude-code'")
-        except Exception as e:
-            print(f"[WARN] RefreshMcpServers skipped: {e}")
+        for server_name in ("claude-code", "antigravity"):
+            try:
+                req = urllib.request.Request(
+                    f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers",
+                    data=json.dumps({"serverName": server_name}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "x-codeium-csrf-token": csrf},
+                    method="POST",
+                )
+                urllib.request.urlopen(req, timeout=5)
+                print(f"[OK] Triggered live RefreshMcpServers for '{server_name}'")
+            except Exception as e:
+                print(f"[WARN] RefreshMcpServers skipped for '{server_name}': {e}")
 
     # 7. Register antigravity MCP in Claude Code
     claude_exe = find_claude_exe()

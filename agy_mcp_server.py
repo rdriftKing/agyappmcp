@@ -2,7 +2,8 @@
 """
 Antigravity <-> Claude Code MCP Server (agy_mcp_server.py)
 
-Provides Model Context Protocol (MCP) tools that allow Claude Code to:
+Provides Model Context Protocol (MCP) tools that allow Claude Code AND
+Antigravity 2.0 itself (`--client antigravity`) to:
 1. Directly interact with the running Antigravity 2.0 Desktop App via `agentapi`:
    - Start new conversations in the Antigravity 2.0 UI (`agy_app_new_conversation`)
    - Send messages to existing conversations in the Antigravity 2.0 UI (`agy_app_send_message`)
@@ -11,16 +12,27 @@ Provides Model Context Protocol (MCP) tools that allow Claude Code to:
    - List configured Antigravity 2.0 projects (`agy_app_list_projects`)
    - Check live connection status (`agy_app_status`)
 2. Directly invoke the Antigravity CLI (`agy.exe`):
-   - Run non-interactive prompts with model/effort/mode selection (`agy_cli_ask`)
    - List all available AI models (`agy_cli_list_models`)
+   - Run non-interactive prompts with model/effort/mode selection (`agy_cli_ask`, Claude Code client only)
+
+Client modes:
+  - Default (`--client claude`): full toolset for Claude Code.
+  - Self mode (`--client antigravity` or `--self`): registered inside Antigravity 2.0's
+    `mcp_config.json`; omits `agy_cli_ask` (no permission-bypass vector), requires explicit
+    `conversation_id` on `agy_app_send_message` with self-send deadlock protection, and
+    inherits the active conversation's project when `project_id` is omitted.
+
+Self-test (no live sessions created):  python agy_mcp_server.py --selftest
 """
 
+import copy
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from datetime import datetime, timezone
@@ -28,7 +40,42 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "antigravity"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
+
+ANTIGRAVITY_CLIENT_TOOLS = frozenset({
+    "agy_app_status",
+    "agy_app_new_conversation",
+    "agy_app_send_message",
+    "agy_app_list_conversations",
+    "agy_app_get_conversation",
+    "agy_app_list_projects",
+    "agy_cli_list_models",
+})
+
+_CLIENT_MODE_OVERRIDE: str | None = None
+
+
+def _parse_client_mode(argv: list[str] | None = None) -> str:
+    args = sys.argv[1:] if argv is None else argv
+    for i, tok in enumerate(args):
+        if tok in ("--self", "--antigravity-client"):
+            return "antigravity"
+        if tok == "--client" and i + 1 < len(args):
+            val = args[i + 1].strip().lower()
+            return "antigravity" if val in ("antigravity", "agy", "self") else val
+        if tok.startswith("--client="):
+            val = tok.split("=", 1)[1].strip().lower()
+            return "antigravity" if val in ("antigravity", "agy", "self") else val
+    env_mode = os.environ.get("AGY_MCP_CLIENT", "").strip().lower()
+    if env_mode in ("antigravity", "agy", "self"):
+        return "antigravity"
+    return "claude"
+
+
+def get_client_mode() -> str:
+    if _CLIENT_MODE_OVERRIDE is not None:
+        return _CLIENT_MODE_OVERRIDE
+    return _parse_client_mode()
 
 BRIDGE_DIR = Path(__file__).resolve().parent
 BRIDGE_ENV_FILE = BRIDGE_DIR / "bridge_env.json"
@@ -117,33 +164,132 @@ def get_app_data_dir() -> Path:
     return Path(b.get("ANTIGRAVITY_APP_DATA_DIR", DEFAULT_APP_DATA_DIR))
 
 
-def resolve_project_id(project_id_or_name: str | None) -> str | None:
+def _decode_folder_uri(uri: str) -> str:
+    if not uri:
+        return ""
+    if uri.startswith("file:///"):
+        return urllib.parse.unquote(uri[len("file:///"):])
+    return urllib.parse.unquote(uri)
+
+
+def _norm_path(path_str: str) -> str:
+    return path_str.replace("\\", "/").rstrip("/").lower()
+
+
+def _extract_project_folders(data: dict[str, Any]) -> list[str]:
+    resources = (data.get("projectResources") or {}).get("resources") or []
+    folders: list[str] = []
+    for r in resources:
+        if not isinstance(r, dict):
+            continue
+        direct = r.get("folderUri")
+        if isinstance(direct, str) and direct:
+            decoded = _decode_folder_uri(direct)
+            if decoded and decoded not in folders:
+                folders.append(decoded)
+        for v in r.values():
+            if isinstance(v, dict):
+                nested = v.get("folderUri")
+                if isinstance(nested, str) and nested:
+                    decoded = _decode_folder_uri(nested)
+                    if decoded and decoded not in folders:
+                        folders.append(decoded)
+    return folders
+
+
+def resolve_project_id(project_id_or_name: str | None, projects_dir: Path | None = None) -> str | None:
     if not project_id_or_name:
         return None
     val = project_id_or_name.strip()
     if not val:
         return None
-    if UUID_RE.match(val) or val == "outside-of-project":
+    if UUID_RE.match(val) or val in ("outside-of-project", "default-cli-project"):
         return val
-    # Try matching project name or folder name from ~/.gemini/config/projects/*.json
-    projects_dir = Path(DEFAULT_CONFIG_DIR) / "projects"
-    if projects_dir.exists():
+    # Try matching project name, ID, full folder path, or folder basename from ~/.gemini/config/projects/*.json
+    pdir = projects_dir if projects_dir is not None else (Path(DEFAULT_CONFIG_DIR) / "projects")
+    if pdir.exists():
         val_lower = val.lower()
-        for p in projects_dir.glob("*.json"):
+        val_norm = _norm_path(val)
+        for p in sorted(pdir.glob("*.json")):
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
                 pid = data.get("id", p.stem)
                 pname = str(data.get("name", "")).strip()
-                if pname.lower() == val_lower or pid.lower() == val_lower:
+                if pname.lower() == val_lower or str(pid).lower() == val_lower:
                     return pid
-                resources = (data.get("projectResources") or {}).get("resources") or []
-                for r in resources:
-                    uri = urllib.parse.unquote(r.get("folderUri", ""))
-                    if uri.lower().endswith("/" + val_lower) or uri.lower().endswith("\\" + val_lower):
+                for folder in _extract_project_folders(data):
+                    fnorm = _norm_path(folder)
+                    if fnorm == val_norm or fnorm.endswith("/" + val_norm):
                         return pid
             except Exception:
                 pass
     return val
+
+
+def get_conversation_project_id(conv_id: str) -> str | None:
+    if not conv_id:
+        return None
+    try:
+        meta = run_agentapi(["get-conversation-metadata", conv_id], timeout=5)
+    except Exception:
+        return None
+    if isinstance(meta, dict):
+        pid = (
+            ((meta.get("response") or {}).get("conversationMetadata") or {})
+            .get("metadata", {})
+            .get("projectId")
+        )
+        if isinstance(pid, str) and pid.strip():
+            return pid.strip()
+    return None
+
+
+def resolve_effective_project_id(
+    project_id: str | None = None,
+    source_conversation_id: str | None = None,
+    app_data: Path | None = None,
+) -> str | None:
+    resolved = resolve_project_id(project_id)
+    if resolved:
+        return resolved
+
+    if source_conversation_id and source_conversation_id.strip():
+        pid = get_conversation_project_id(source_conversation_id.strip())
+        if pid:
+            return pid
+
+    data_dir = app_data or get_app_data_dir()
+    latest_conv = get_most_recent_conversation_id(data_dir)
+    if latest_conv:
+        pid = get_conversation_project_id(latest_conv)
+        if pid:
+            return pid
+
+    b = load_bridge_env()
+    fallback = str(b.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    return fallback or None
+
+
+def _is_conversation_executing_tool(app_data: Path, conv_id: str, tool_name: str) -> bool:
+    steps, _, _ = read_transcript_lines(app_data, conv_id)
+    for s in reversed(steps):
+        stype = s.get("type", "")
+        if stype == "PLANNER_RESPONSE":
+            if s.get("status") == "DONE":
+                return False
+            for c in s.get("tool_calls") or []:
+                if not isinstance(c, dict):
+                    continue
+                cname = str(c.get("name") or "")
+                cargs = c.get("args") or {}
+                if cname == tool_name or cname.endswith(f"_{tool_name}"):
+                    return True
+                if isinstance(cargs, dict) and str(cargs.get("ToolName") or "") == tool_name:
+                    return True
+            return False
+        if stype in ("USER_INPUT", "ERROR_MESSAGE"):
+            return False
+    return False
 
 
 def run_agentapi(args: list[str], project_id: str | None = None, timeout: int = 30) -> dict[str, Any]:
@@ -377,14 +523,22 @@ def tool_agy_app_status(_args: dict[str, Any]) -> dict[str, Any]:
     b = load_bridge_env()
     app_data = get_app_data_dir()
     latest_conv = get_most_recent_conversation_id(app_data)
+    client_mode = get_client_mode()
 
     agentapi_ok = False
     agentapi_detail = ""
+    latest_project_id = None
     if latest_conv and b.get("ANTIGRAVITY_LS_ADDRESS") and b.get("ANTIGRAVITY_CSRF_TOKEN"):
         try:
             res = run_agentapi(["get-conversation-metadata", latest_conv], timeout=10)
             agentapi_ok = bool(res)
             agentapi_detail = "Connected to running Antigravity 2.0 language_server via agentapi."
+            if isinstance(res, dict):
+                latest_project_id = (
+                    ((res.get("response") or {}).get("conversationMetadata") or {})
+                    .get("metadata", {})
+                    .get("projectId")
+                ) or None
         except Exception as e:
             agentapi_detail = str(e)
     else:
@@ -394,52 +548,72 @@ def tool_agy_app_status(_args: dict[str, Any]) -> dict[str, Any]:
     cli_exists = os.path.exists(agy_cli) or bool(shutil.which(agy_cli))
 
     return {
+        "client_mode": client_mode,
         "antigravity_app_connected": agentapi_ok,
         "agentapi_status": agentapi_detail,
         "ls_address": b.get("ANTIGRAVITY_LS_ADDRESS"),
         "app_data_dir": str(app_data),
         "latest_conversation_id": latest_conv,
         "latest_conversation_title": get_conversation_title(app_data, latest_conv) if latest_conv else "",
+        "latest_conversation_project_id": latest_project_id,
+        "bridge_env_project_id": b.get("ANTIGRAVITY_PROJECT_ID"),
         "bridge_env_updated_at": b.get("updated_at"),
         "agy_cli_installed": cli_exists,
         "agy_cli_path": agy_cli,
-        "caller_claude_session": get_caller_claude_session(),
+        "caller_claude_session": None if client_mode == "antigravity" else get_caller_claude_session(),
     }
 
 
 def tool_agy_app_new_conversation(args: dict[str, Any]) -> dict[str, Any]:
-    prompt = args.get("prompt", "").strip()
+    prompt = str(args.get("prompt") or "").strip()
     if not prompt:
         raise ValueError("'prompt' is required.")
 
-    model = args.get("model", "pro").strip() or "pro"
-    title = args.get("title", "").strip()
-    project_id = args.get("project_id", "").strip() or None
-    wait_for_response = bool(args.get("wait_for_response", True))
+    client_mode = get_client_mode()
+    default_wait = False if client_mode == "antigravity" else True
+
+    model = str(args.get("model") or "pro").strip() or "pro"
+    title = str(args.get("title") or "").strip()
+    profile = str(args.get("profile") or "").strip()
+    project_id = str(args.get("project_id") or "").strip() or None
+    source_conv_id = str(args.get("source_conversation_id") or "").strip() or None
+    wait_for_response = bool(args.get("wait_for_response", default_wait))
     timeout_seconds = int(args.get("timeout_seconds", 120))
 
     app_data = get_app_data_dir()
+    effective_project_id = resolve_effective_project_id(
+        project_id=project_id,
+        source_conversation_id=source_conv_id,
+        app_data=app_data,
+    )
+
     brain_dir = app_data / "brain"
     before_ids = {d.name for d in brain_dir.iterdir() if d.is_dir()} if brain_dir.exists() else set()
     start_ts = time.time()
 
-    full_prompt = prompt + format_claude_sender_footer()
+    footer = "" if client_mode == "antigravity" else format_claude_sender_footer()
+    full_prompt = prompt + footer
     cmd_args = ["new-conversation", f"--model={model}"]
     if title:
         cmd_args.append(f"--title={title}")
+    if profile:
+        cmd_args.append(f"--profile={profile}")
     cmd_args.append(full_prompt)
 
-    api_res = run_agentapi(cmd_args, project_id=project_id, timeout=30)
+    api_res = run_agentapi(cmd_args, project_id=effective_project_id, timeout=30)
     conv_id = extract_conversation_id(api_res)
     if not conv_id:
         conv_id = find_newest_conversation_since(app_data, before_ids, start_ts, timeout=8.0)
 
+    resolved_title = title or (get_conversation_title(app_data, conv_id) if conv_id else "")
     result: dict[str, Any] = {
         "status": "started",
+        "client_mode": client_mode,
         "conversation_id": conv_id,
+        "project_id": effective_project_id,
         "model": model,
-        "title": title,
-        "caller_claude_session": get_caller_claude_session(),
+        "title": resolved_title,
+        "caller_claude_session": None if client_mode == "antigravity" else get_caller_claude_session(),
         "agentapi_response": api_res,
     }
 
@@ -456,26 +630,45 @@ def tool_agy_app_new_conversation(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool_agy_app_send_message(args: dict[str, Any]) -> dict[str, Any]:
-    message = args.get("message", "").strip()
+    message = str(args.get("message") or "").strip()
     if not message:
         raise ValueError("'message' is required.")
 
-    app_data = get_app_data_dir()
-    conv_id = args.get("conversation_id", "").strip()
-    if not conv_id:
-        conv_id = get_most_recent_conversation_id(app_data) or ""
-    if not conv_id:
-        raise ValueError("No conversation_id provided and could not determine most recent conversation.")
+    client_mode = get_client_mode()
+    default_wait = False if client_mode == "antigravity" else True
 
-    title = args.get("title", "").strip()
-    project_id = args.get("project_id", "").strip() or None
-    wait_for_response = bool(args.get("wait_for_response", True))
+    app_data = get_app_data_dir()
+    conv_id = str(args.get("conversation_id") or "").strip()
+    source_conv_id = str(args.get("source_conversation_id") or "").strip() or None
+
+    if client_mode == "antigravity":
+        if not conv_id:
+            raise ValueError(
+                "'conversation_id' is required when calling agy_app_send_message from Antigravity "
+                "(to prevent sending a message to the currently running conversation)."
+            )
+        if source_conv_id and source_conv_id == conv_id:
+            raise ValueError("Cannot send a message to the calling conversation itself.")
+        if _is_conversation_executing_tool(app_data, conv_id, "agy_app_send_message"):
+            raise ValueError(
+                f"Refused self-send: target conversation '{conv_id}' is currently executing agy_app_send_message."
+            )
+    else:
+        if not conv_id:
+            conv_id = get_most_recent_conversation_id(app_data) or ""
+        if not conv_id:
+            raise ValueError("No conversation_id provided and could not determine most recent conversation.")
+
+    title = str(args.get("title") or "").strip()
+    project_id = str(args.get("project_id") or "").strip() or None
+    wait_for_response = bool(args.get("wait_for_response", default_wait))
     timeout_seconds = int(args.get("timeout_seconds", 120))
 
     steps_before, _, _ = read_transcript_lines(app_data, conv_id)
     baseline_count = len(steps_before)
 
-    full_message = message + format_claude_sender_footer()
+    footer = "" if client_mode == "antigravity" else format_claude_sender_footer()
+    full_message = message + footer
     cmd_args = ["send-message"]
     if title:
         cmd_args.extend(["--title", title])
@@ -484,10 +677,11 @@ def tool_agy_app_send_message(args: dict[str, Any]) -> dict[str, Any]:
     api_res = run_agentapi(cmd_args, project_id=project_id, timeout=30)
     result: dict[str, Any] = {
         "status": "sent",
+        "client_mode": client_mode,
         "conversation_id": conv_id,
         "conversation_title": get_conversation_title(app_data, conv_id),
         "baseline_steps": baseline_count,
-        "caller_claude_session": get_caller_claude_session(),
+        "caller_claude_session": None if client_mode == "antigravity" else get_caller_claude_session(),
         "agentapi_response": api_res,
     }
 
@@ -617,25 +811,17 @@ def tool_agy_app_get_conversation(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def tool_agy_app_list_projects(_args: dict[str, Any]) -> dict[str, Any]:
-    projects_dir = Path(DEFAULT_CONFIG_DIR) / "projects"
+def tool_agy_app_list_projects(_args: dict[str, Any], projects_dir: Path | None = None) -> dict[str, Any]:
+    pdir = projects_dir if projects_dir is not None else (Path(DEFAULT_CONFIG_DIR) / "projects")
     projects = []
-    if projects_dir.exists():
-        for p in sorted(projects_dir.glob("*.json")):
+    if pdir.exists():
+        for p in sorted(pdir.glob("*.json")):
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
-                resources = (data.get("projectResources") or {}).get("resources") or []
-                folders = []
-                for r in resources:
-                    uri = r.get("folderUri", "")
-                    if uri.startswith("file:///"):
-                        folders.append(urllib.parse.unquote(uri[len("file:///"):]))
-                    elif uri:
-                        folders.append(uri)
                 projects.append({
                     "project_id": data.get("id", p.stem),
                     "name": data.get("name", p.stem),
-                    "folders": folders,
+                    "folders": _extract_project_folders(data),
                 })
             except Exception:
                 pass
@@ -743,11 +929,19 @@ TOOLS = [
                 },
                 "project_id": {
                     "type": "string",
-                    "description": "Optional Antigravity 2.0 project ID (see agy_app_list_projects).",
+                    "description": "Optional Antigravity 2.0 project ID, project name, or workspace folder path (see agy_app_list_projects). If omitted, automatically inherits the active/source conversation's project.",
+                },
+                "source_conversation_id": {
+                    "type": "string",
+                    "description": "Optional calling Antigravity conversation UUID; used to deterministically inherit the same project when project_id is omitted.",
+                },
+                "profile": {
+                    "type": "string",
+                    "description": "Optional agent profile name (--profile).",
                 },
                 "wait_for_response": {
                     "type": "boolean",
-                    "description": "Wait for the Antigravity 2.0 agent to complete its turn and return its reply. Defaults to true.",
+                    "description": "Wait for the Antigravity 2.0 agent to complete its turn and return its reply. Defaults to true for Claude Code, false for Antigravity self-calls.",
                     "default": True,
                 },
                 "timeout_seconds": {
@@ -781,9 +975,13 @@ TOOLS = [
                     "type": "string",
                     "description": "Optional project ID.",
                 },
+                "source_conversation_id": {
+                    "type": "string",
+                    "description": "Optional calling Antigravity conversation UUID (used to guard against accidental self-send).",
+                },
                 "wait_for_response": {
                     "type": "boolean",
-                    "description": "Wait for the Antigravity 2.0 agent to complete its reply and return it. Defaults to true.",
+                    "description": "Wait for the Antigravity 2.0 agent to complete its reply and return it. Defaults to true for Claude Code, false for Antigravity self-calls.",
                     "default": True,
                 },
                 "timeout_seconds": {
@@ -911,6 +1109,51 @@ TOOL_HANDLERS = {
 }
 
 
+def is_tool_allowed(tool_name: str, client_mode: str | None = None) -> bool:
+    mode = client_mode if client_mode is not None else get_client_mode()
+    if mode == "antigravity":
+        return tool_name in ANTIGRAVITY_CLIENT_TOOLS
+    return tool_name in TOOL_HANDLERS
+
+
+def get_tools_for_client(client_mode: str | None = None) -> list[dict[str, Any]]:
+    mode = client_mode if client_mode is not None else get_client_mode()
+    if mode != "antigravity":
+        return TOOLS
+
+    filtered: list[dict[str, Any]] = []
+    for t in TOOLS:
+        if t["name"] not in ANTIGRAVITY_CLIENT_TOOLS:
+            continue
+        item = copy.deepcopy(t)
+        props = item.get("inputSchema", {}).get("properties", {})
+        if item["name"] == "agy_app_new_conversation":
+            if "wait_for_response" in props:
+                props["wait_for_response"]["default"] = False
+                props["wait_for_response"]["description"] = (
+                    "Wait for the new Antigravity 2.0 session to complete its first turn and return its reply. "
+                    "Defaults to false in Antigravity self-mode so session creation returns immediately."
+                )
+        elif item["name"] == "agy_app_send_message":
+            item["description"] = (
+                "Send a message to another existing conversation inside the Antigravity 2.0 Desktop App "
+                "(conversation_id is required; self-send to the calling conversation is blocked)."
+            )
+            item["inputSchema"]["required"] = ["conversation_id", "message"]
+            if "conversation_id" in props:
+                props["conversation_id"]["description"] = (
+                    "Target conversation UUID in Antigravity 2.0 (required; must not be the calling conversation)."
+                )
+            if "wait_for_response" in props:
+                props["wait_for_response"]["default"] = False
+                props["wait_for_response"]["description"] = (
+                    "Wait for the target Antigravity 2.0 session to complete its reply and return it. "
+                    "Defaults to false in Antigravity self-mode to avoid blocking."
+                )
+        filtered.append(item)
+    return filtered
+
+
 # ============================================================================
 # JSON-RPC 2.0 Stdio MCP Transport
 # ============================================================================
@@ -965,7 +1208,7 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"tools": TOOLS},
+            "result": {"tools": get_tools_for_client()},
         }
 
     if method == "resources/list":
@@ -985,6 +1228,12 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
     if method == "tools/call":
         tool_name = params.get("name", "")
         tool_args = params.get("arguments") or {}
+        if not is_tool_allowed(tool_name):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Tool not available in '{get_client_mode()}' mode: {tool_name}"},
+            }
         handler = TOOL_HANDLERS.get(tool_name)
         if not handler:
             return {
@@ -1020,11 +1269,247 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def selftest() -> int:
+    """Offline self-test covering Claude mode, Antigravity self-mode, project resolution, and guardrails."""
+    global _CLIENT_MODE_OVERRIDE, run_agentapi, get_app_data_dir, DEFAULT_CONFIG_DIR
+    results: list[bool] = []
+
+    def case(name: str, ok: bool, detail: Any = "") -> None:
+        results.append(bool(ok))
+        print(("[PASS] " if ok else "[FAIL] ") + name + ("" if ok else f" | {str(detail)[:300]}"))
+
+    orig_mode = _CLIENT_MODE_OVERRIDE
+    orig_run_agentapi = run_agentapi
+    orig_get_app_data = get_app_data_dir
+    orig_config_dir = DEFAULT_CONFIG_DIR
+
+    tmp = Path(tempfile.mkdtemp(prefix="agy_mcp_selftest_"))
+    try:
+        # Prepare fake config/projects and fake app_data/brain
+        fake_cfg = tmp / "config"
+        fake_projects = fake_cfg / "projects"
+        fake_projects.mkdir(parents=True, exist_ok=True)
+        proj_git_id = "11111111-1111-4111-8111-111111111111"
+        proj_plain_id = "22222222-2222-4222-8222-222222222222"
+        (fake_projects / f"{proj_git_id}.json").write_text(json.dumps({
+            "id": proj_git_id,
+            "name": "DemoGitProject",
+            "projectResources": {
+                "resources": [{"gitFolder": {"folderUri": "file:///c%3A/workspace/DemoGitProject", "defaultBranch": "main"}}]
+            },
+        }), encoding="utf-8")
+        (fake_projects / f"{proj_plain_id}.json").write_text(json.dumps({
+            "id": proj_plain_id,
+            "name": "DemoFolderProject",
+            "projectResources": {
+                "resources": [{"folderUri": "file:///c:/workspace/DemoFolderProject"}]
+            },
+        }), encoding="utf-8")
+
+        fake_app_data = tmp / "antigravity"
+        active_conv_id = "33333333-3333-4333-8333-333333333333"
+        other_conv_id = "44444444-4444-4444-8444-444444444444"
+        new_conv_id = "55555555-5555-4555-8555-555555555555"
+
+        for cid, steps in [
+            (active_conv_id, [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "create session"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "RUNNING",
+                    "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": "antigravity", "ToolName": "agy_app_send_message"}}],
+                },
+            ]),
+            (other_conv_id, [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "hello"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "world", "tool_calls": []},
+            ]),
+        ]:
+            log_dir = fake_app_data / "brain" / cid / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            tr = log_dir / "transcript.jsonl"
+            tr.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+        # Ensure active_conv_id has newer mtime than other_conv_id
+        other_tr = fake_app_data / "brain" / other_conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        os.utime(other_tr, (time.time() - 60, time.time() - 60))
+
+        DEFAULT_CONFIG_DIR = str(fake_cfg)
+        get_app_data_dir = lambda: fake_app_data  # noqa: E731
+
+        recorded_calls: list[dict[str, Any]] = []
+
+        def fake_run_agentapi(args: list[str], project_id: str | None = None, timeout: int = 30) -> dict[str, Any]:
+            recorded_calls.append({"args": list(args), "project_id": project_id, "timeout": timeout})
+            if args and args[0] == "get-conversation-metadata":
+                cid = args[1] if len(args) > 1 else ""
+                pid = proj_git_id if cid == active_conv_id else proj_plain_id
+                return {"response": {"conversationMetadata": {"metadata": {"projectId": pid}}}}
+            if args and args[0] == "new-conversation":
+                return {"conversationId": new_conv_id}
+            if args and args[0] == "send-message":
+                return {"ok": True}
+            return {}
+
+        run_agentapi = fake_run_agentapi
+
+        # 1. Tool list in Claude mode vs Antigravity mode
+        _CLIENT_MODE_OVERRIDE = "claude"
+        claude_tools = [t["name"] for t in handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]]
+        case("claude mode exposes all 8 tools including agy_cli_ask", len(claude_tools) == 8 and "agy_cli_ask" in claude_tools, claude_tools)
+
+        _CLIENT_MODE_OVERRIDE = "antigravity"
+        agy_tools_list = handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
+        agy_tool_names = [t["name"] for t in agy_tools_list]
+        case("antigravity mode exposes 7 safe tools and hides agy_cli_ask",
+             len(agy_tool_names) == 7 and "agy_cli_ask" not in agy_tool_names and "agy_app_new_conversation" in agy_tool_names,
+             agy_tool_names)
+
+        send_schema = next(t for t in agy_tools_list if t["name"] == "agy_app_send_message")["inputSchema"]
+        new_schema = next(t for t in agy_tools_list if t["name"] == "agy_app_new_conversation")["inputSchema"]
+        case("antigravity mode requires conversation_id on send_message",
+             "conversation_id" in send_schema.get("required", []), send_schema)
+        case("antigravity mode defaults wait_for_response=False on new_conversation",
+             new_schema["properties"]["wait_for_response"]["default"] is False, new_schema)
+
+        # 2. Reject agy_cli_ask call in Antigravity mode
+        ask_resp = handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                   "params": {"name": "agy_cli_ask", "arguments": {"prompt": "hi"}}})
+        case("antigravity mode rejects tools/call for agy_cli_ask", "error" in ask_resp, ask_resp)
+
+        # 3. Project extraction & resolution for gitFolder + plain folderUri
+        listed = tool_agy_app_list_projects({})["projects"]
+        git_proj = next(p for p in listed if p["project_id"] == proj_git_id)
+        case("list_projects extracts gitFolder.folderUri",
+             git_proj["folders"] == ["c:/workspace/DemoGitProject"], git_proj)
+        case("resolve_project_id matches gitFolder full Windows path",
+             resolve_project_id(r"C:\workspace\DemoGitProject") == proj_git_id, resolve_project_id(r"C:\workspace\DemoGitProject"))
+        case("resolve_project_id matches project name",
+             resolve_project_id("DemoGitProject") == proj_git_id, resolve_project_id("DemoGitProject"))
+
+        # 4. new_conversation inherits current project automatically when project_id is omitted
+        recorded_calls.clear()
+        new_resp = handle_request({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "agy_app_new_conversation",
+                "arguments": {"title": "Test_session_A", "prompt": "Session ready"},
+            },
+        })
+        new_data = json.loads(new_resp["result"]["content"][0]["text"])
+        new_call = next(c for c in recorded_calls if c["args"][0] == "new-conversation")
+        case("new_conversation succeeds in antigravity mode without waiting",
+             not new_resp["result"]["isError"] and new_data["conversation_id"] == new_conv_id and "completed" not in new_data,
+             new_data)
+        case("new_conversation inherits active conversation project_id automatically",
+             new_data["project_id"] == proj_git_id and new_call["project_id"] == proj_git_id,
+             {"new_data": new_data, "new_call": new_call})
+        case("new_conversation passes --title and clean prompt (no Claude footer)",
+             "--title=Test_session_A" in new_call["args"] and new_call["args"][-1] == "Session ready",
+             new_call["args"])
+
+        # 5. new_conversation respects explicit source_conversation_id project
+        recorded_calls.clear()
+        src_resp = tool_agy_app_new_conversation({
+            "title": "Test_session_B",
+            "prompt": "Hello",
+            "source_conversation_id": other_conv_id,
+        })
+        case("new_conversation inherits project from explicit source_conversation_id",
+             src_resp["project_id"] == proj_plain_id, src_resp)
+
+        # 6. send_message guardrails in antigravity mode
+        missing_cid = handle_request({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "agy_app_send_message", "arguments": {"message": "ping"}},
+        })
+        case("send_message rejects missing conversation_id in antigravity mode",
+             missing_cid["result"]["isError"] and "conversation_id" in missing_cid["result"]["content"][0]["text"],
+             missing_cid)
+
+        self_send_by_src = handle_request({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "agy_app_send_message",
+                       "arguments": {"conversation_id": other_conv_id, "source_conversation_id": other_conv_id, "message": "ping"}},
+        })
+        case("send_message rejects self-send matching source_conversation_id",
+             self_send_by_src["result"]["isError"] and "calling conversation" in self_send_by_src["result"]["content"][0]["text"],
+             self_send_by_src)
+
+        self_send_active = handle_request({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "agy_app_send_message",
+                       "arguments": {"conversation_id": active_conv_id, "message": "ping"}},
+        })
+        case("send_message rejects self-send to conversation executing agy_app_send_message",
+             self_send_active["result"]["isError"] and "Refused self-send" in self_send_active["result"]["content"][0]["text"],
+             self_send_active)
+
+        ok_send = handle_request({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "agy_app_send_message",
+                       "arguments": {"conversation_id": other_conv_id, "message": "hello peer"}},
+        })
+        case("send_message succeeds to another idle conversation",
+             not ok_send["result"]["isError"] and json.loads(ok_send["result"]["content"][0]["text"])["status"] == "sent",
+             ok_send)
+
+        # 7. sync_env preserve_session_keys behavior
+        sys.path.insert(0, str(BRIDGE_DIR))
+        import sync_env as se  # noqa: WPS433
+
+        orig_se_file = se.BRIDGE_ENV_FILE
+        orig_env_pid = os.environ.get("ANTIGRAVITY_PROJECT_ID")
+        orig_env_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        try:
+            se.BRIDGE_ENV_FILE = tmp / "bridge_env.json"
+            se.BRIDGE_ENV_FILE.write_text(json.dumps({
+                "ANTIGRAVITY_PROJECT_ID": proj_git_id,
+                "ANTIGRAVITY_CONVERSATION_ID": active_conv_id,
+            }), encoding="utf-8")
+            os.environ["ANTIGRAVITY_PROJECT_ID"] = "stale-sidecar-proj"
+            os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "stale-sidecar-conv"
+            saved_sidecar = se.save_bridge_env({"SIDECAR_ACTIVE": True}, preserve_session_keys=True)
+            case("sync_env sidecar preserves existing project/conversation IDs",
+                 saved_sidecar["ANTIGRAVITY_PROJECT_ID"] == proj_git_id
+                 and saved_sidecar["ANTIGRAVITY_CONVERSATION_ID"] == active_conv_id,
+                 saved_sidecar)
+            saved_hook = se.save_bridge_env({"ANTIGRAVITY_PROJECT_ID": proj_plain_id}, preserve_session_keys=False)
+            case("sync_env hook updates project/conversation IDs",
+                 saved_hook["ANTIGRAVITY_PROJECT_ID"] == proj_plain_id,
+                 saved_hook)
+        finally:
+            se.BRIDGE_ENV_FILE = orig_se_file
+            if orig_env_pid is None:
+                os.environ.pop("ANTIGRAVITY_PROJECT_ID", None)
+            else:
+                os.environ["ANTIGRAVITY_PROJECT_ID"] = orig_env_pid
+            if orig_env_cid is None:
+                os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            else:
+                os.environ["ANTIGRAVITY_CONVERSATION_ID"] = orig_env_cid
+    finally:
+        _CLIENT_MODE_OVERRIDE = orig_mode
+        run_agentapi = orig_run_agentapi
+        get_app_data_dir = orig_get_app_data
+        DEFAULT_CONFIG_DIR = orig_config_dir
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    passed = results.count(True)
+    total = len(results)
+    print(f"Summary: {passed}/{total} passed")
+    return 0 if passed == total else 1
+
+
 def main():
-    if hasattr(sys.stdin, "reconfigure"):
-        sys.stdin.reconfigure(encoding="utf-8")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
+    if "--selftest" in sys.argv[1:]:
+        sys.exit(selftest())
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
 
     while True:
         line = sys.stdin.readline()

@@ -34,21 +34,27 @@ def load_existing() -> dict:
     return {}
 
 
-def save_bridge_env(extra: dict | None = None) -> dict:
+def save_bridge_env(extra: dict | None = None, preserve_session_keys: bool = False) -> dict:
     data = load_existing()
 
-    env_keys = [
+    connection_keys = [
         "ANTIGRAVITY_LS_ADDRESS",
         "ANTIGRAVITY_CSRF_TOKEN",
         "ANTIGRAVITY_AGENTAPI_EXE",
         "ANTIGRAVITY_APP_DATA_DIR",
-        "ANTIGRAVITY_PROJECT_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
         "ANTIGRAVITY_LS_VERSION",
     ]
-    for k in env_keys:
+    session_keys = [
+        "ANTIGRAVITY_PROJECT_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ]
+    for k in connection_keys:
         val = os.environ.get(k)
         if val:
+            data[k] = val
+    for k in session_keys:
+        val = os.environ.get(k)
+        if val and (not preserve_session_keys or not data.get(k)):
             data[k] = val
 
     if not data.get("ANTIGRAVITY_AGENTAPI_EXE") and os.path.exists(DEFAULT_AGENTAPI_EXE):
@@ -88,23 +94,26 @@ def run_hook():
                 conv_id = payload.get("conversationId")
                 if conv_id:
                     extra["ANTIGRAVITY_CONVERSATION_ID"] = conv_id
+                proj_id = payload.get("projectId") or payload.get("project_id")
+                if proj_id:
+                    extra["ANTIGRAVITY_PROJECT_ID"] = proj_id
                 cwd = payload.get("cwd")
                 if cwd:
                     extra["LAST_CWD"] = cwd
     except Exception:
         pass
 
-    save_bridge_env(extra)
+    save_bridge_env(extra, preserve_session_keys=False)
     sys.stdout.write("{}\n")
     sys.stdout.flush()
 
 
 def run_sidecar():
-    save_bridge_env({"SIDECAR_ACTIVE": True})
+    save_bridge_env({"SIDECAR_ACTIVE": True}, preserve_session_keys=True)
     try:
         while True:
             time.sleep(30)
-            save_bridge_env({"SIDECAR_ACTIVE": True})
+            save_bridge_env({"SIDECAR_ACTIVE": True}, preserve_session_keys=True)
     except KeyboardInterrupt:
         pass
 
