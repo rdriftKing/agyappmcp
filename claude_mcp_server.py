@@ -21,6 +21,7 @@ Self-test (no network, fake claude):  python claude_mcp_server.py --selftest
 """
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -29,8 +30,15 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+_BRIDGE_DIR = Path(__file__).resolve().parent
+if str(_BRIDGE_DIR) not in sys.path:
+    sys.path.insert(0, str(_BRIDGE_DIR))
+import agent_log  # noqa: E402  全專案紀錄（Agent principles.md 第五條）
+
+AGY_APP_DATA_DIR = Path.home() / ".gemini" / "antigravity"
+
 SERVER_NAME = "claude-code"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 
 # Workspace root: env AMATEUR_WS overrides; otherwise this machine's Amateur workspace.
 WS_DEFAULT = r"D:\5791\Amateur_for_Ray"
@@ -235,6 +243,22 @@ def _current_agy_conversation_id() -> str:
     return ""
 
 
+def _claude_session_cwd(name: str) -> str | None:
+    """接收端 Claude Code 對話的工作資料夾＝專案資料夾（Manager 在專案資料夾開啟），紀錄寫在這裡。"""
+    want = re.sub(r"\s*\[[^\]]*\]\s*$", "", (name or "").strip())
+    sessions_dir = Path.home() / ".claude" / "sessions"
+    if not want or not sessions_dir.exists():
+        return None
+    for sf in sorted(sessions_dir.glob("*.json")):
+        try:
+            data = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if str(data.get("name") or "").strip() == want and data.get("cwd"):
+            return str(data["cwd"])
+    return None
+
+
 def tool_claude_send_message(args: dict[str, Any]) -> dict[str, Any]:
     to = args.get("to")
     message = args.get("message")
@@ -248,7 +272,8 @@ def tool_claude_send_message(args: dict[str, Any]) -> dict[str, Any]:
     if blocked:
         raise ToolError("Message withheld by the outbound gate: " + "; ".join(blocked))
 
-    agy_cid = _current_agy_conversation_id()
+    src = args.get("source_conversation_id")
+    agy_cid = (src.strip() if isinstance(src, str) and src.strip() else "") or _current_agy_conversation_id()
     routing_note = (
         f"\n\n[Reply routing: Sent from Antigravity 2.0 App"
         + (f" (conversation_id: {agy_cid})" if agy_cid else "")
@@ -265,7 +290,29 @@ def tool_claude_send_message(args: dict[str, Any]) -> dict[str, Any]:
     if isinstance(summary, str) and summary.strip():
         payload["summary"] = summary.strip()[:200]
 
-    return _mcp_serve_call("SendMessage", payload)
+    sender_title = agent_log.get_agy_title(AGY_APP_DATA_DIR, agy_cid) if agy_cid else ""
+    target = to.strip()
+    rec: dict[str, Any] = {
+        "project_dir": _claude_session_cwd(target) or "",
+        "from": {"app": "antigravity", "conversation_id": agy_cid or "unknown", "name": sender_title,
+                 "role": agent_log.parse_role(sender_title)},
+        "to": {"app": "claude", "conversation_id": target, "name": target,
+               "role": agent_log.parse_role(target) or ("Manager" if "manager" in target.lower() else "")},
+        "actual_model": agent_log.detect_actual_model(AGY_APP_DATA_DIR, agy_cid) if agy_cid else None,
+    }
+    rec.update(agent_log.parse_header(message))
+    rec["content"] = message
+    project_dir = rec["project_dir"] or None
+    try:
+        res = _mcp_serve_call("SendMessage", payload)
+    except Exception as e:
+        agent_log.append_record(project_dir, {"event": "傳送失敗", "error": f"{type(e).__name__}: {e}", **rec})
+        raise
+    log_info = agent_log.append_record(project_dir, {"event": "傳送", **rec})
+    if isinstance(res, dict):
+        res.update(log_info)
+        return res
+    return {"result": res, **log_info}
 
 
 def tool_claude_status(_args: dict[str, Any]) -> dict[str, Any]:
@@ -396,6 +443,10 @@ TOOLS = [
                 "summary": {
                     "type": "string",
                     "description": "Optional short 5-10 word summary label.",
+                },
+                "source_conversation_id": {
+                    "type": "string",
+                    "description": "Your own (the calling) Antigravity conversation UUID. Pass it so the reply routing and the project log record the correct sender.",
                 },
             },
             "required": ["to", "message"],
@@ -533,6 +584,44 @@ def selftest() -> int:
         case("child failure surfaces exit_code and is_error", not err and '"exit_code": 1' in t and '"is_error": true' in t, t)
         err, t = call({"prompt": "hi", "timeout_seconds": 9999})
         case("reject timeout above the cap", err and "timeout_seconds" in t, t)
+
+        # 全專案紀錄：claude_send_message 寫入接收端 Claude 對話的專案資料夾
+        global _mcp_serve_call, AGY_APP_DATA_DIR
+        keep_serve, keep_app = _mcp_serve_call, AGY_APP_DATA_DIR
+        keep_home = os.environ.get("USERPROFILE"), os.environ.get("HOME")
+        fake_home = Path(tmp) / "home"
+        proj = Path(tmp) / "DemoProject"
+        proj.mkdir(parents=True, exist_ok=True)
+        (fake_home / ".claude" / "sessions").mkdir(parents=True, exist_ok=True)
+        (fake_home / ".claude" / "sessions" / "123.json").write_text(
+            json.dumps({"name": "Demo_Manager_max_01", "cwd": str(proj), "sessionId": "s-1"}), encoding="utf-8")
+        os.environ["USERPROFILE"] = os.environ["HOME"] = str(fake_home)
+        sent = []
+        try:
+            _mcp_serve_call = lambda name, payload, timeout=15.0: sent.append(payload) or {"ok": True}  # noqa: E731
+            AGY_APP_DATA_DIR = Path(tmp) / "agy"
+            (AGY_APP_DATA_DIR / "annotations").mkdir(parents=True, exist_ok=True)
+            cid = "66666666-6666-4666-8666-666666666666"
+            (AGY_APP_DATA_DIR / "annotations" / f"{cid}.pbtxt").write_text('title: "Demo_Consultant_high_01"', encoding="utf-8")
+            r = handle_request({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+                "name": "claude_send_message", "arguments": {
+                    "to": "Demo_Manager_max_01", "source_conversation_id": cid,
+                    "message": "訊息類型：放行\n問題編號：P001\n驗證通過"}}})["result"]
+            logs = sorted((proj / "agent_logs").glob("*.jsonl"))
+            rec = json.loads(logs[-1].read_text(encoding="utf-8").splitlines()[-1]) if logs else {}
+            case("claude_send_message succeeds and routes reply to source_conversation_id",
+                 not r["isError"] and sent and cid in sent[-1]["message"], r)
+            case("claude_send_message writes project log in the receiving session's cwd",
+                 rec.get("event") == "傳送" and rec.get("message_type") == "放行" and rec.get("issue_id") == "P001"
+                 and rec.get("from", {}).get("role") == "Consultant" and rec.get("to", {}).get("role") == "Manager",
+                 rec)
+        finally:
+            _mcp_serve_call, AGY_APP_DATA_DIR = keep_serve, keep_app
+            for k, v in zip(("USERPROFILE", "HOME"), keep_home):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
     finally:
         SESSIONS_FILE = keep_sessions
         for k in ("CLAUDE_MCP_FAKE_EXE", "FAKE_CLAUDE_LOG"):

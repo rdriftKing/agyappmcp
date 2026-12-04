@@ -13,3 +13,8 @@ venv/
 # claude_ask: sessions created by the bridge (runtime state)
 claude_ask_sessions.json
 claude_ask_sessions.tmp
+
+# 全專案紀錄（找不到專案資料夾時的備用位置；正式紀錄在各專案資料夾）
+agent_logs_unassigned/
+agent_logs/
+.write.lock

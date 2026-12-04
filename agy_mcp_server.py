@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "antigravity"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 
 ANTIGRAVITY_CLIENT_TOOLS = frozenset({
     "agy_app_status",
@@ -78,6 +78,9 @@ def get_client_mode() -> str:
     return _parse_client_mode()
 
 BRIDGE_DIR = Path(__file__).resolve().parent
+if str(BRIDGE_DIR) not in sys.path:
+    sys.path.insert(0, str(BRIDGE_DIR))
+import agent_log  # noqa: E402  全專案紀錄（Agent principles.md 第五條）
 BRIDGE_ENV_FILE = BRIDGE_DIR / "bridge_env.json"
 
 HOME = Path.home()
@@ -516,6 +519,119 @@ def get_most_recent_conversation_id(app_data: Path) -> str | None:
 
 
 # ============================================================================
+# 傳送對象解析與全專案紀錄
+# ============================================================================
+
+def resolve_conversation_by_title(app_data: Path, title: str) -> str:
+    """用對話名稱找對話編號：必須剛好一個完全相符，否則報錯（避免送錯角色）。"""
+    want = (title or "").strip()
+    brain_dir = app_data / "brain"
+    matches: list[str] = []
+    if brain_dir.exists():
+        for d in brain_dir.iterdir():
+            if d.is_dir() and UUID_RE.match(d.name) and agent_log.get_agy_title(app_data, d.name).strip() == want:
+                matches.append(d.name)
+    if not matches:
+        raise ValueError(
+            f"找不到名稱為 '{want}' 的 Antigravity 對話（名稱須完全相符）。可用 agy_app_list_conversations 查詢。"
+        )
+    if len(matches) > 1:
+        raise ValueError(
+            f"名稱 '{want}' 對應到 {len(matches)} 個對話：{', '.join(sorted(matches))}。"
+            "請改用 conversation_id 指定，並依命名規則讓名稱不重複。"
+        )
+    return matches[0]
+
+
+def resolve_target_conversation(app_data: Path, args: dict[str, Any]) -> str:
+    """傳送對象必須明確指定（conversation_id 或 conversation_title），不再預設送到最近使用的對話。"""
+    conv_id = str(args.get("conversation_id") or "").strip()
+    title = str(args.get("conversation_title") or "").strip()
+    if conv_id and title:
+        by_title = resolve_conversation_by_title(app_data, title)
+        if by_title != conv_id:
+            raise ValueError(
+                f"conversation_id '{conv_id}' 與 conversation_title '{title}'（{by_title}）不是同一個對話。"
+            )
+        return conv_id
+    if conv_id:
+        return conv_id
+    if title:
+        return resolve_conversation_by_title(app_data, title)
+    raise ValueError(
+        "必須指定傳送對象：conversation_id 或 conversation_title 擇一。"
+        "不指定時不再預設送到最近使用的對話，以免同時開多個角色時送錯對象。"
+    )
+
+
+def _workspace_folder(uri: str) -> str:
+    folder = _decode_folder_uri(uri)
+    # Windows 為 file:///d:/... → d:/...；POSIX 為 file:///home/... → 需補回開頭的 /
+    if folder and not re.match(r"^[A-Za-z]:", folder) and not folder.startswith("/") and uri.startswith("file:///"):
+        folder = "/" + folder
+    return folder
+
+
+def get_conversation_workspace(conv_id: str) -> str | None:
+    """對話所屬的工作區資料夾＝專案資料夾，紀錄寫在這裡的 agent_logs/。"""
+    if not conv_id:
+        return None
+    try:
+        meta = run_agentapi(["get-conversation-metadata", conv_id], timeout=5)
+    except Exception:
+        return None
+    md = (((meta or {}).get("response") or {}).get("conversationMetadata") or {}).get("metadata") or {}
+    for ws in md.get("workspaces") or []:
+        if isinstance(ws, dict):
+            folder = _workspace_folder(str(ws.get("workspaceFolderAbsoluteUri") or ""))
+            if folder:
+                return folder
+    for uri in md.get("workspaceUris") or []:
+        folder = _workspace_folder(str(uri))
+        if folder:
+            return folder
+    return None
+
+
+def find_calling_conversation(app_data: Path, tool_name: str, exclude: str = "", scan_limit: int = 30) -> str:
+    """Antigravity 自身呼叫時，找出「正在執行這個工具」的對話＝傳送者；不是剛好一個就回傳空字串。"""
+    brain_dir = app_data / "brain"
+    if not brain_dir.exists():
+        return ""
+    entries: list[tuple[float, str]] = []
+    for d in brain_dir.iterdir():
+        if d.is_dir() and UUID_RE.match(d.name) and d.name != exclude:
+            tr = d / ".system_generated" / "logs" / "transcript.jsonl"
+            entries.append(((tr.stat().st_mtime if tr.exists() else d.stat().st_mtime), d.name))
+    entries.sort(reverse=True)
+    hits = [cid for _, cid in entries[:scan_limit] if _is_conversation_executing_tool(app_data, cid, tool_name)]
+    return hits[0] if len(hits) == 1 else ""
+
+
+def describe_sender(app_data: Path, args: dict[str, Any], tool_name: str, exclude: str = "") -> dict[str, Any]:
+    """傳送者資訊：Claude 端為 Claude Code 對話；Antigravity 端為來源對話。"""
+    if get_client_mode() == "antigravity":
+        cid = str(args.get("source_conversation_id") or "").strip() or find_calling_conversation(app_data, tool_name, exclude)
+        title = agent_log.get_agy_title(app_data, cid) if cid else ""
+        return {"app": "antigravity", "conversation_id": cid or "unknown", "name": title,
+                "role": agent_log.parse_role(title)}
+    info = get_caller_claude_session() or {}
+    name = str(info.get("name") or "")
+    return {"app": "claude", "conversation_id": str(info.get("session_id") or "unknown"), "name": name,
+            "role": agent_log.parse_role(name) or ("Manager" if not name else "")}
+
+
+def log_message(project_dir: str | None, sender: dict[str, Any], receiver: dict[str, Any],
+                content: str, event: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    rec: dict[str, Any] = {"event": event, "project_dir": project_dir or "", "from": sender, "to": receiver}
+    rec.update(agent_log.parse_header(content))
+    if extra:
+        rec.update(extra)
+    rec["content"] = content
+    return agent_log.append_record(project_dir, rec)
+
+
+# ============================================================================
 # Tool Implementations
 # ============================================================================
 
@@ -617,6 +733,29 @@ def tool_agy_app_new_conversation(args: dict[str, Any]) -> dict[str, Any]:
         "agentapi_response": api_res,
     }
 
+    # 確認實際模型：指定的代號不能用時，Antigravity 會悄悄改用 flash 層級，不會報錯
+    actual_model = None
+    if conv_id and agent_log.is_specific_model(model):
+        actual_model = agent_log.detect_actual_model(app_data, conv_id, wait_seconds=15)
+        result["actual_model"] = actual_model
+        if actual_model is None:
+            result["model_check"] = "無法讀取實際模型，請手動確認。"
+        elif actual_model != model:
+            result["model_mismatch"] = True
+            result["model_check"] = f"實際模型 {actual_model} 與要求的 {model} 不符（可能被退回 flash 層級），不可繼續使用此對話。"
+        else:
+            result["model_check"] = "實際模型與要求相符。"
+
+    project_dir = get_conversation_workspace(conv_id) if conv_id else None
+    sender = describe_sender(app_data, args, "agy_app_new_conversation", exclude=conv_id or "")
+    receiver = {"app": "antigravity", "conversation_id": conv_id or "unknown", "name": resolved_title,
+                "role": agent_log.parse_role(resolved_title)}
+    log_extra = {"requested_model": model, "actual_model": actual_model, "profile": profile}
+    result.update(log_message(project_dir, sender, receiver, prompt, "開新對話", log_extra))
+    if result.get("model_mismatch"):
+        agent_log.append_record(project_dir, {"event": "實際模型與要求不符", "project_dir": project_dir or "",
+                                              "to": receiver, "requested_model": model, "actual_model": actual_model})
+
     if wait_for_response and conv_id:
         wait_res = wait_for_conversation_turn(
             app_data=app_data,
@@ -625,8 +764,24 @@ def tool_agy_app_new_conversation(args: dict[str, Any]) -> dict[str, Any]:
             timeout_seconds=timeout_seconds,
         )
         result.update(wait_res)
+        _log_sync_reply(project_dir, receiver, sender, wait_res)
 
     return result
+
+
+def _log_sync_reply(project_dir: str | None, replier: dict[str, Any], to: dict[str, Any], wait_res: dict[str, Any]) -> None:
+    """呼叫端等待回覆時，對方的回覆也是一則角色之間的訊息，要一併記錄。"""
+    reply = str(wait_res.get("reply") or "")
+    partial = str(wait_res.get("partial_reply") or "")
+    err = str(wait_res.get("error") or "")
+    if reply:
+        log_message(project_dir, replier, to, reply, "回覆（同步等待）")
+    elif wait_res.get("timed_out"):
+        agent_log.append_record(project_dir, {"event": "等待回覆逾時", "project_dir": project_dir or "",
+                                              "from": replier, "to": to, "partial_reply": partial, "error": err})
+    elif err:
+        agent_log.append_record(project_dir, {"event": "等待回覆失敗", "project_dir": project_dir or "",
+                                              "from": replier, "to": to, "error": err})
 
 
 def tool_agy_app_send_message(args: dict[str, Any]) -> dict[str, Any]:
@@ -638,26 +793,17 @@ def tool_agy_app_send_message(args: dict[str, Any]) -> dict[str, Any]:
     default_wait = False if client_mode == "antigravity" else True
 
     app_data = get_app_data_dir()
-    conv_id = str(args.get("conversation_id") or "").strip()
     source_conv_id = str(args.get("source_conversation_id") or "").strip() or None
+    # 必須明確指定對象（conversation_id 或 conversation_title），錯誤訊息含 'conversation_id' 字樣
+    conv_id = resolve_target_conversation(app_data, args)
 
     if client_mode == "antigravity":
-        if not conv_id:
-            raise ValueError(
-                "'conversation_id' is required when calling agy_app_send_message from Antigravity "
-                "(to prevent sending a message to the currently running conversation)."
-            )
         if source_conv_id and source_conv_id == conv_id:
             raise ValueError("Cannot send a message to the calling conversation itself.")
         if _is_conversation_executing_tool(app_data, conv_id, "agy_app_send_message"):
             raise ValueError(
                 f"Refused self-send: target conversation '{conv_id}' is currently executing agy_app_send_message."
             )
-    else:
-        if not conv_id:
-            conv_id = get_most_recent_conversation_id(app_data) or ""
-        if not conv_id:
-            raise ValueError("No conversation_id provided and could not determine most recent conversation.")
 
     title = str(args.get("title") or "").strip()
     project_id = str(args.get("project_id") or "").strip() or None
@@ -674,7 +820,19 @@ def tool_agy_app_send_message(args: dict[str, Any]) -> dict[str, Any]:
         cmd_args.extend(["--title", title])
     cmd_args.extend([conv_id, full_message])
 
-    api_res = run_agentapi(cmd_args, project_id=project_id, timeout=30)
+    project_dir = get_conversation_workspace(conv_id)
+    target_title = agent_log.get_agy_title(app_data, conv_id)
+    sender = describe_sender(app_data, args, "agy_app_send_message", exclude=conv_id)
+    receiver = {"app": "antigravity", "conversation_id": conv_id, "name": target_title,
+                "role": agent_log.parse_role(target_title)}
+    target_model = agent_log.detect_actual_model(app_data, conv_id)
+    try:
+        api_res = run_agentapi(cmd_args, project_id=project_id, timeout=30)
+    except Exception as e:
+        log_message(project_dir, sender, receiver, message, "傳送失敗",
+                    {"error": f"{type(e).__name__}: {e}", "actual_model": target_model})
+        raise
+    log_info = log_message(project_dir, sender, receiver, message, "傳送", {"actual_model": target_model})
     result: dict[str, Any] = {
         "status": "sent",
         "client_mode": client_mode,
@@ -684,6 +842,7 @@ def tool_agy_app_send_message(args: dict[str, Any]) -> dict[str, Any]:
         "caller_claude_session": None if client_mode == "antigravity" else get_caller_claude_session(),
         "agentapi_response": api_res,
     }
+    result.update(log_info)
 
     if wait_for_response:
         wait_res = wait_for_conversation_turn(
@@ -693,6 +852,7 @@ def tool_agy_app_send_message(args: dict[str, Any]) -> dict[str, Any]:
             timeout_seconds=timeout_seconds,
         )
         result.update(wait_res)
+        _log_sync_reply(project_dir, receiver, sender, wait_res)
 
     return result
 
@@ -955,7 +1115,7 @@ TOOLS = [
     },
     {
         "name": "agy_app_send_message",
-        "description": "Send a message to an existing conversation inside the Antigravity 2.0 Desktop App (defaults to the most recent conversation if conversation_id is omitted) and optionally wait for the agent's reply.",
+        "description": "Send a message to an existing conversation inside the Antigravity 2.0 Desktop App and optionally wait for the agent's reply. The target MUST be given explicitly: conversation_id or conversation_title (exact, unique match). The message is recorded in the project's agent_logs.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -965,7 +1125,11 @@ TOOLS = [
                 },
                 "conversation_id": {
                     "type": "string",
-                    "description": "Target conversation UUID in Antigravity 2.0. If omitted, sends to the most recently active conversation.",
+                    "description": "Target conversation UUID in Antigravity 2.0. Give this or conversation_title (one is required).",
+                },
+                "conversation_title": {
+                    "type": "string",
+                    "description": "Target conversation title, e.g. 'Amateur_Worker_high_01'. Must match exactly one conversation. Give this or conversation_id.",
                 },
                 "title": {
                     "type": "string",
@@ -1137,12 +1301,13 @@ def get_tools_for_client(client_mode: str | None = None) -> list[dict[str, Any]]
         elif item["name"] == "agy_app_send_message":
             item["description"] = (
                 "Send a message to another existing conversation inside the Antigravity 2.0 Desktop App "
-                "(conversation_id is required; self-send to the calling conversation is blocked)."
+                "(conversation_id or conversation_title is required; self-send to the calling conversation is blocked). "
+                "Pass your own conversation id as source_conversation_id so the log records the sender."
             )
-            item["inputSchema"]["required"] = ["conversation_id", "message"]
             if "conversation_id" in props:
                 props["conversation_id"]["description"] = (
-                    "Target conversation UUID in Antigravity 2.0 (required; must not be the calling conversation)."
+                    "Target conversation UUID in Antigravity 2.0 (this or conversation_title is required; "
+                    "must not be the calling conversation)."
                 )
             if "wait_for_response" in props:
                 props["wait_for_response"]["default"] = False
@@ -1337,6 +1502,16 @@ def selftest() -> int:
         DEFAULT_CONFIG_DIR = str(fake_cfg)
         get_app_data_dir = lambda: fake_app_data  # noqa: E731
 
+        # 專案資料夾（紀錄寫在這裡的 agent_logs/）與對話名稱
+        fake_ws = tmp / "workspace" / "DemoProject"
+        fake_ws.mkdir(parents=True, exist_ok=True)
+        orig_unassigned = agent_log.UNASSIGNED_DIR
+        agent_log.UNASSIGNED_DIR = tmp / "agent_logs_unassigned"
+        ann_dir = fake_app_data / "annotations"
+        ann_dir.mkdir(parents=True, exist_ok=True)
+        (ann_dir / f"{other_conv_id}.pbtxt").write_text('title: "Demo_Worker_high_01"\n', encoding="utf-8")
+        (ann_dir / f"{active_conv_id}.pbtxt").write_text('title: "Demo_Consultant_high_01"\n', encoding="utf-8")
+
         recorded_calls: list[dict[str, Any]] = []
 
         def fake_run_agentapi(args: list[str], project_id: str | None = None, timeout: int = 30) -> dict[str, Any]:
@@ -1344,7 +1519,10 @@ def selftest() -> int:
             if args and args[0] == "get-conversation-metadata":
                 cid = args[1] if len(args) > 1 else ""
                 pid = proj_git_id if cid == active_conv_id else proj_plain_id
-                return {"response": {"conversationMetadata": {"metadata": {"projectId": pid}}}}
+                return {"response": {"conversationMetadata": {"metadata": {
+                    "projectId": pid,
+                    "workspaces": [{"workspaceFolderAbsoluteUri": fake_ws.as_uri()}],
+                }}}}
             if args and args[0] == "new-conversation":
                 return {"conversationId": new_conv_id}
             if args and args[0] == "send-message":
@@ -1367,8 +1545,9 @@ def selftest() -> int:
 
         send_schema = next(t for t in agy_tools_list if t["name"] == "agy_app_send_message")["inputSchema"]
         new_schema = next(t for t in agy_tools_list if t["name"] == "agy_app_new_conversation")["inputSchema"]
-        case("antigravity mode requires conversation_id on send_message",
-             "conversation_id" in send_schema.get("required", []), send_schema)
+        case("antigravity mode send_message schema offers conversation_id and conversation_title",
+             "conversation_id" in send_schema["properties"] and "conversation_title" in send_schema["properties"],
+             send_schema)
         case("antigravity mode defaults wait_for_response=False on new_conversation",
              new_schema["properties"]["wait_for_response"]["default"] is False, new_schema)
 
@@ -1456,6 +1635,77 @@ def selftest() -> int:
              not ok_send["result"]["isError"] and json.loads(ok_send["result"]["content"][0]["text"])["status"] == "sent",
              ok_send)
 
+        # 6b. 傳送對象必須明確指定；可用對話名稱；訊息寫入全專案紀錄
+        _CLIENT_MODE_OVERRIDE = "claude"
+        no_target = handle_request({
+            "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+            "params": {"name": "agy_app_send_message", "arguments": {"message": "ping", "wait_for_response": False}},
+        })
+        case("claude mode send_message rejects missing target (no most-recent fallback)",
+             no_target["result"]["isError"] and "conversation_title" in no_target["result"]["content"][0]["text"],
+             no_target)
+
+        bad_title = handle_request({
+            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+            "params": {"name": "agy_app_send_message",
+                       "arguments": {"conversation_title": "No_Such_x_99", "message": "ping", "wait_for_response": False}},
+        })
+        case("send_message rejects unknown conversation_title",
+             bad_title["result"]["isError"] and "No_Such_x_99" in bad_title["result"]["content"][0]["text"], bad_title)
+
+        header_msg = "訊息類型：退件\n問題編號：P003\n第幾次退回：2\n退件者：Consultant\n此問題上次由誰放行：無\n退件原因：測試"
+        by_title = handle_request({
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": {"name": "agy_app_send_message",
+                       "arguments": {"conversation_title": "Demo_Worker_high_01", "message": header_msg,
+                                     "wait_for_response": False}},
+        })
+        by_title_data = json.loads(by_title["result"]["content"][0]["text"]) if not by_title["result"]["isError"] else {}
+        case("send_message resolves conversation_title to the unique conversation",
+             by_title_data.get("conversation_id") == other_conv_id, by_title)
+
+        log_files = sorted((fake_ws / agent_log.LOG_SUBDIR).glob("*.jsonl"))
+        last_rec = json.loads(log_files[-1].read_text(encoding="utf-8").splitlines()[-1]) if log_files else {}
+        case("send_message appends a record to <project>/agent_logs/<YYYY-MM>.jsonl",
+             bool(log_files) and last_rec.get("event") == "傳送" and last_rec.get("content") == header_msg,
+             {"files": [str(f) for f in log_files], "last": last_rec})
+        case("log record parses header fields and receiver role",
+             last_rec.get("message_type") == "退件" and last_rec.get("issue_id") == "P003"
+             and last_rec.get("reject_count") == "2" and last_rec.get("last_passed_by") == "無"
+             and last_rec.get("to", {}).get("role") == "Worker",
+             last_rec)
+
+        (ann_dir / f"{new_conv_id}.pbtxt").write_text('title: "Demo_Worker_high_01"\n', encoding="utf-8")
+        (fake_app_data / "brain" / new_conv_id).mkdir(parents=True, exist_ok=True)
+        dup = handle_request({
+            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+            "params": {"name": "agy_app_send_message",
+                       "arguments": {"conversation_title": "Demo_Worker_high_01", "message": "ping", "wait_for_response": False}},
+        })
+        case("send_message rejects ambiguous conversation_title",
+             dup["result"]["isError"] and "2 個對話" in dup["result"]["content"][0]["text"], dup)
+        (ann_dir / f"{new_conv_id}.pbtxt").unlink()
+
+        case("parse_role reads role from naming rule",
+             agent_log.parse_role("Amateur_Worker_xhigh_02") == "Worker" and agent_log.parse_role("random title") == "",
+             agent_log.parse_role("Amateur_Worker_xhigh_02"))
+
+        import sqlite3  # noqa: WPS433
+        conv_dir = fake_app_data / "conversations"
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        dbc = sqlite3.connect(str(conv_dir / f"{other_conv_id}.db"))
+        dbc.execute("create table executor_metadata (idx integer, data blob)")
+        dbc.execute("insert into executor_metadata values (0, ?)",
+                    (b"bash_command_reminder:\x01running_tasks_reminder@\x00\x12gemini-4-neon-high\x12\x23",))
+        dbc.commit()
+        dbc.close()
+        case("detect_actual_model reads main model from executor_metadata",
+             agent_log.detect_actual_model(fake_app_data, other_conv_id) == "gemini-4-neon-high",
+             agent_log.detect_actual_model(fake_app_data, other_conv_id))
+        case("is_specific_model distinguishes tiers from model ids",
+             agent_log.is_specific_model("gemini-4-neon-high") and not agent_log.is_specific_model("pro"), "")
+        _CLIENT_MODE_OVERRIDE = "antigravity"
+
         # 7. sync_env preserve_session_keys behavior
         sys.path.insert(0, str(BRIDGE_DIR))
         import sync_env as se  # noqa: WPS433
@@ -1492,6 +1742,10 @@ def selftest() -> int:
                 os.environ["ANTIGRAVITY_CONVERSATION_ID"] = orig_env_cid
     finally:
         _CLIENT_MODE_OVERRIDE = orig_mode
+        try:
+            agent_log.UNASSIGNED_DIR = orig_unassigned
+        except NameError:
+            pass
         run_agentapi = orig_run_agentapi
         get_app_data_dir = orig_get_app_data
         DEFAULT_CONFIG_DIR = orig_config_dir

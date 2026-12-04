@@ -40,13 +40,13 @@ python install_mcp.py
 
 ### 1. Antigravity App 控制工具 (`antigravity` MCP)
 
-> **說明**：Claude Code 端註冊為完整模式（全部 8 個工具）；Antigravity 2.0 自身註冊為 `--client antigravity` 模式（開放以下 7 個 App／模型工具，**不暴露** `agy_cli_ask`，且 `agy_app_new_conversation` / `agy_app_send_message` 預設 `wait_for_response=false`、`agy_app_send_message` 必填 `conversation_id` 並阻擋對自己傳訊）。
+> **說明**：Claude Code 端註冊為完整模式（全部 8 個工具）；Antigravity 2.0 自身註冊為 `--client antigravity` 模式（開放以下 7 個 App／模型工具，**不暴露** `agy_cli_ask`，且 `agy_app_new_conversation` / `agy_app_send_message` 預設 `wait_for_response=false`、`agy_app_send_message` 阻擋對自己傳訊）。兩種模式的 `agy_app_send_message` 都必須以 `conversation_id` 或 `conversation_title` 明確指定對象。
 
 | 工具名稱 | 功能說明 |
 | :--- | :--- |
 | `agy_app_status` | 檢查與執行中 **Antigravity 2.0 桌面 App** (`agentapi`) 及 `agy.exe` CLI 的連線狀態、最新對話 ID 與所屬 Project ID。 |
 | `agy_app_new_conversation` | 直接在 **Antigravity 2.0 桌面 App** 建立新對話並發送 Prompt（支援 `title`、`project_id`、`source_conversation_id`、`model`、`profile`；未填 `project_id` 時自動繼承當前／來源對話所屬 Project）。 |
-| `agy_app_send_message` | 直接傳送訊息至 **Antigravity 2.0 桌面 App** 中的既有對話（Claude 端未填 `conversation_id` 時預設最新活躍對話；AGY 自身模式必填 `conversation_id` 且阻擋自傳）。 |
+| `agy_app_send_message` | 直接傳送訊息至 **Antigravity 2.0 桌面 App** 中的既有對話（必須以 `conversation_id` 或 `conversation_title` 指定對象，不再預設最新活躍對話；AGY 自身模式阻擋自傳）。 |
 | `agy_app_list_conversations` | 列出 Antigravity 2.0 桌面 App 中最近的對話清單（含標題、`conversation_id`、`idle`/`working` 狀態與最後訊息摘要）。 |
 | `agy_app_get_conversation` | 讀取指定對話的完整對話紀錄（`USER_INPUT`、`PLANNER_RESPONSE`、思考過程與 Artifact `.md` 檔案清單）。 |
 | `agy_app_list_projects` | 列出 Antigravity 2.0 桌面 App 中設定的所有專案 ID 與資料夾路徑（支援一般資料夾與 Git 專案）。 |
@@ -67,10 +67,21 @@ python install_mcp.py
 ## Prompt 使用範例
 
 ### 在 Claude Code 裡下 Prompt：
-- *「請用 `antigravity` MCP 的 `agy_app_send_message` 傳訊息給目前最新的 Antigravity 對話，請它幫我分析這段邏輯並等待它回覆。」*
+- *「請用 `antigravity` MCP 的 `agy_app_send_message` 傳訊息給名稱為 `Amateur_Worker_high_01` 的 Antigravity 對話，請它幫我分析這段邏輯並等待它回覆。」*
 - *「請用 `agy_app_new_conversation` 在 Antigravity App 開一個新對話執行 Architecture Review。」*
 - *「請用 `agy_app_list_conversations` 與 `agy_app_get_conversation` 讀取剛剛 Antigravity 對話的最新結果與產出的 Artifacts。」*
 
 ### 在 Antigravity 2.0 App 裡下 Prompt：
 - *「請用 `antigravity` MCP 的 `agy_app_new_conversation` 在同一個 Project 中建立一個名為 `Test_session_A` 的新 Session。」*
 - *「請用 `claude-code` MCP 的 `claude_ask` 詢問 Claude Code 對這個架構的看法，並把它的回覆整理給我。」*
+
+## 全專案紀錄（agent_logs）
+
+`agy_app_new_conversation`、`agy_app_send_message`、`claude_send_message` 每次傳訊都會自動寫一筆紀錄（`agent_log.py`），規則依 Agent Build 資料夾的 Agent principles.md 第五條：
+
+- **位置**：`<專案資料夾>\agent_logs\<年-月>.jsonl`，每行一筆，只往後加。專案資料夾取自 Antigravity 對話的工作區；送往 Claude 時取自接收端 Claude Code 對話的工作資料夾。找不到時寫到本 repo 的 `agent_logs_unassigned\`（不進 git）。
+- **欄位**：時間、事件（開新對話／傳送／傳送失敗／回覆（同步等待）／等待回覆逾時／實際模型與要求不符）、傳送者與接收者（app、對話編號、名稱、角色）、訊息開頭固定欄位（訊息類型、問題編號、第幾次退回、退件者、此問題上次由誰放行）、要求的模型與實際模型、完整內容。
+- **角色**：從對話名稱「專案名稱_角色_模型等級_序號」解析。
+- **紀錄失敗不會擋下傳訊**，但工具結果會附上 `log_error`。
+- **實際模型檢查**：`agy_app_new_conversation` 指定具體模型代號時，會讀 `conversations\<對話編號>.db` 確認實際模型；不符時結果帶 `model_mismatch: true`，代表被自動退回 flash 層級。
+- **傳送對象必須明確指定**：`agy_app_send_message` 需給 `conversation_id` 或 `conversation_title`（名稱需完全相符且唯一），不再預設送到最近使用的對話。Antigravity 角色呼叫時請帶 `source_conversation_id`（自己的對話編號），紀錄才記得到傳送者。
