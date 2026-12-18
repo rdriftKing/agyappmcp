@@ -85,3 +85,26 @@ python install_mcp.py
 - **紀錄失敗不會擋下傳訊**，但工具結果會附上 `log_error`。
 - **實際模型檢查**：`agy_app_new_conversation` 指定具體模型代號時，會讀 `conversations\<對話編號>.db` 確認實際模型；不符時結果帶 `model_mismatch: true`，代表被自動退回 flash 層級。
 - **傳送對象必須明確指定**：`agy_app_send_message` 需給 `conversation_id` 或 `conversation_title`（名稱需完全相符且唯一），不再預設送到最近使用的對話。Antigravity 角色呼叫時請帶 `source_conversation_id`（自己的對話編號），紀錄才記得到傳送者。
+
+### Claude Code 內部的訊息（claude_hook_log.py）
+
+Manager 開 Claude Code 子代理（例如 Sonnet 階段的 Worker）、或用 SendMessage 傳訊給子代理時，不經過 MCP 工具，改由 Claude Code 的 Hook 記錄，寫入同一份 `agent_logs`、同樣的格式。在專案資料夾的 `.claude/settings.json` 加上：
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {"matcher": "Agent|SendMessage",
+       "hooks": [{"type": "command", "command": "python \"D:\\5791\\agyappmcp\\claude_hook_log.py\""}]}
+    ]
+  }
+}
+```
+
+- 開子代理時，`description` 請照命名規則填對話名稱（例如 `Amateur_Worker_sonnet-max_03`），紀錄靠它辨識角色與要求的模型。
+- Hook 會比對子代理回傳的 `resolvedModel`；與名稱中的模型不符（例如被 fork 模式蓋成 Opus）時另記「實際模型與要求不符」。
+- Hook 出任何錯都不會擋下 Claude Code 的動作。自我測試：`python claude_hook_log.py --selftest`。
+
+### 實際模型的判斷方式
+
+先讀 Antigravity 對話紀錄裡每則回覆的 `model` 欄位（Antigravity 2.39 起提供，最準確）；對話還沒有回覆時，改讀 `conversations\<對話編號>.db` 的執行設定。

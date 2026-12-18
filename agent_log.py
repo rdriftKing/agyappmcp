@@ -10,7 +10,8 @@ agy_mcp_server.py 與 claude_mcp_server.py 共用的紀錄模組，依 Agent pri
 也提供：
   - parse_header()：從訊息開頭解析固定欄位（訊息類型、問題編號、第幾次退回、退件者、此問題上次由誰放行）。
   - parse_role()：從對話名稱「專案名稱_角色_模型等級_序號」取出角色。
-  - detect_actual_model()：從 Antigravity 對話資料庫讀出實際使用的主模型，用來發現被自動退回 flash 的情況。
+  - detect_actual_model()：讀出 Antigravity 對話實際使用的主模型（先讀對話紀錄的 model 欄位，再讀對話資料庫），
+    用來發現被自動退回 flash 的情況。
 """
 
 from __future__ import annotations
@@ -97,24 +98,48 @@ def _read_executor_metadata(db_path: Path) -> list[bytes]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _transcript_model(app_data: Path, conv_id: str) -> str | None:
+    """Antigravity 2.39 起，對話紀錄的每則回覆都有 model 欄位（實際使用的模型）。取最後一則回覆的值。"""
+    tr = Path(app_data) / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        lines = tr.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        return None
+    for line in reversed(lines):
+        try:
+            step = json.loads(line)
+        except Exception:
+            continue
+        if step.get("type") == "PLANNER_RESPONSE" and step.get("model"):
+            return str(step["model"])
+    return None
+
+
+def _db_model(app_data: Path, conv_id: str) -> str | None:
+    db_path = Path(app_data) / "conversations" / f"{conv_id}.db"
+    if not db_path.exists():
+        return None
+    try:
+        found = None
+        for blob in _read_executor_metadata(db_path):
+            m = _MAIN_MODEL_RE.search(blob)
+            if m:
+                found = m.group(1).decode("utf-8", "replace")
+        return found
+    except Exception:
+        return None
+
+
 def detect_actual_model(app_data: Path, conv_id: str, wait_seconds: float = 0.0) -> str | None:
-    """讀 conversations/<id>.db 的 executor_metadata，取出實際主模型代號；讀不到回傳 None。"""
+    """實際使用的主模型代號：先讀對話紀錄的 model 欄位（每則回覆都有，最準確），
+    還沒有回覆時改讀 conversations/<id>.db 的 executor_metadata；都讀不到回傳 None。"""
     if not conv_id:
         return None
-    db_path = Path(app_data) / "conversations" / f"{conv_id}.db"
     deadline = time.time() + max(0.0, wait_seconds)
     while True:
-        if db_path.exists():
-            try:
-                found = None
-                for blob in _read_executor_metadata(db_path):
-                    m = _MAIN_MODEL_RE.search(blob)
-                    if m:
-                        found = m.group(1).decode("utf-8", "replace")
-                if found:
-                    return found
-            except Exception:
-                pass
+        found = _transcript_model(app_data, conv_id) or _db_model(app_data, conv_id)
+        if found:
+            return found
         if time.time() >= deadline:
             return None
         time.sleep(0.5)
