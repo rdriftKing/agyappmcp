@@ -96,6 +96,9 @@ Manager 開 Claude Code 子代理（例如 Sonnet 階段的 Worker）、或用 S
     "PostToolUse": [
       {"matcher": "Agent|SendMessage",
        "hooks": [{"type": "command", "command": "python \"D:\\5791\\agyappmcp\\claude_hook_log.py\""}]}
+    ],
+    "SubagentStop": [
+      {"hooks": [{"type": "command", "command": "python \"D:\\5791\\agyappmcp\\claude_hook_log.py\""}]}
     ]
   }
 }
@@ -103,6 +106,9 @@ Manager 開 Claude Code 子代理（例如 Sonnet 階段的 Worker）、或用 S
 
 - 開子代理時，`description` 請照命名規則填對話名稱（例如 `Amateur_Worker_sonnet-max_03`），紀錄靠它辨識角色與要求的模型。
 - Hook 會比對子代理回傳的 `resolvedModel`；與名稱中的模型不符（例如被 fork 模式蓋成 Opus）時另記「實際模型與要求不符」。
+- 子代理在背景執行時，回覆不在 Agent 工具的結果裡，由 SubagentStop 記錄；兩邊都拿到同一則回覆時只記一次。
+- 只記錄角色子代理（description 符合命名規則，或類型為 worker-sonnet）；Manager 自己的輔助子代理（例如 Explore）不記錄。
+- 2026-12-19 在 Claude Code 桌面版實測：worker-sonnet 子代理實際以 claude-sonnet-5-5、Effort max 執行，未被預設的 fork 模式蓋掉。
 - Hook 出任何錯都不會擋下 Claude Code 的動作。自我測試：`python claude_hook_log.py --selftest`。
 
 ### 實際模型的判斷方式
